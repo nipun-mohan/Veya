@@ -31,6 +31,10 @@ class VeyaBootstrap extends StatefulWidget {
 class _VeyaBootstrapState extends State<VeyaBootstrap> {
   VeyaStore? _store;
   bool _startupFailed = false;
+  // Firebase is initialized asynchronously. Keep Firebase-dependent widgets
+  // out of the first frame so a device configuration issue cannot prevent the
+  // application from rendering its local sign-in experience.
+  bool _firebaseReady = false;
 
   @override
   void initState() {
@@ -67,6 +71,7 @@ class _VeyaBootstrapState extends State<VeyaBootstrap> {
       firebaseReady = true;
       _configureCrashReporting();
       await _configureAnalytics();
+      if (mounted) setState(() => _firebaseReady = true);
     } catch (_) {
       // A temporary Firebase or device-service failure must never leave the
       // application frozen on its splash screen. Login will surface a useful
@@ -118,6 +123,7 @@ class _VeyaBootstrapState extends State<VeyaBootstrap> {
     store: _store,
     startupFailed: _startupFailed,
     retryStartup: _load,
+    firebaseReady: _firebaseReady,
   );
 }
 
@@ -125,11 +131,13 @@ class VeyaApp extends StatelessWidget {
   final VeyaStore? store;
   final bool startupFailed;
   final VoidCallback retryStartup;
+  final bool firebaseReady;
   const VeyaApp({
     super.key,
     required this.store,
     required this.startupFailed,
     required this.retryStartup,
+    required this.firebaseReady,
   });
   @override
   Widget build(BuildContext context) {
@@ -146,9 +154,12 @@ class VeyaApp extends StatelessWidget {
         GlobalWidgetsLocalizations.delegate,
         GlobalCupertinoLocalizations.delegate,
       ],
-      navigatorObservers: [
-        FirebaseAnalyticsObserver(analytics: FirebaseAnalytics.instance),
-      ],
+      // FirebaseAnalytics.instance calls Firebase.app() internally. It must
+      // not be accessed until the asynchronous Firebase initialization above
+      // has completed, otherwise Flutter renders an error page on launch.
+      navigatorObservers: firebaseReady
+          ? [FirebaseAnalyticsObserver(analytics: FirebaseAnalytics.instance)]
+          : const [],
       home: VeyaSplash(
         ready: current != null,
         child: current == null

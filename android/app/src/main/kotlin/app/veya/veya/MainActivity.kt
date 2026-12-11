@@ -20,6 +20,7 @@ import com.google.android.gms.common.api.Status
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import io.flutter.plugins.GeneratedPluginRegistrant
 import java.security.MessageDigest
 
 class MainActivity : FlutterActivity() {
@@ -41,7 +42,7 @@ class MainActivity : FlutterActivity() {
   super.onCreate(savedInstanceState)
  }
  override fun configureFlutterEngine(engine: FlutterEngine) {
-  super.configureFlutterEngine(engine)
+  GeneratedPluginRegistrant.registerWith(engine)
   bridge = MethodChannel(engine.dartExecutor.binaryMessenger, "app.veya/assistant")
   bridge.setMethodCallHandler { call, result ->
    val prefs = getSharedPreferences("assistant", MODE_PRIVATE)
