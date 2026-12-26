@@ -2,17 +2,33 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+import asyncio
 import hashlib
 import hmac
 import os
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 from google.cloud import firestore
+import google.auth
+from google.auth.transport.requests import Request as GoogleAuthRequest
 
 TRIAL_DAYS = 5
 MONTHLY_PRICE_INR = '129'
 COLLECTION = os.environ.get('VEYA_SUBSCRIPTIONS_COLLECTION', 'veya_subscriptions')
+GOOGLE_PLAY_SCOPE = 'https://www.googleapis.com/auth/androidpublisher'
+
+
+class GooglePlayPurchaseExpired(Exception):
+    """Play no longer retains this expired purchase token."""
+
+GOOGLE_PLAY_PRODUCT_IDS = frozenset(
+    value.strip() for value in os.environ.get(
+        'GOOGLE_PLAY_SUBSCRIPTION_IDS',
+        'veya_premium_monthly,veya_premium_yearly',
+    ).split(',') if value.strip()
+)
 
 
 def _timestamp(value: datetime) -> str:
@@ -30,6 +46,14 @@ def _from_timestamp(value: Any) -> datetime | None:
     if isinstance(value, (int, float)):
         return datetime.fromtimestamp(value, UTC)
     return None
+
+
+def _google_play_is_active(state: str, expiry: Any, now: datetime) -> bool:
+    expires_at = _from_timestamp(expiry)
+    return (state.lower() in {
+        'subscription_state_active', 'subscription_state_in_grace_period',
+        'subscription_state_canceled',
+    } and expires_at is not None and expires_at > now)
 
 
 class SubscriptionStore:
@@ -64,13 +88,19 @@ class SubscriptionStore:
     def _public(self, record: dict[str, Any], now: datetime) -> dict[str, Any]:
         status = str(record.get('status') or 'pending_payment')
         trial_ends = _from_timestamp(record.get('trial_ends_at'))
+        current_end = _from_timestamp(record.get('current_period_ends_at'))
         if status == 'trialing' and trial_ends and now >= trial_ends:
             status = 'active'
+        # A Play entitlement is valid only through the period returned by the
+        # Developer API. Do not leave a stale locally cached active status in
+        # place after it has expired.
+        if status in {'trialing', 'active'} and current_end and now >= current_end:
+            status = 'expired'
         return {
             'status': status, 'provider': record.get('provider'), 'plan': record.get('plan', 'monthly'),
             'trial_started_at': record.get('trial_started_at'), 'trial_ends_at': record.get('trial_ends_at'),
             'current_period_ends_at': record.get('current_period_ends_at'),
-            'subscription_id': record.get('subscription_id'), 'enforcement_enabled': False,
+            'subscription_id': record.get('subscription_id'), 'enforcement_enabled': True,
             'trial_price_inr': '0', 'monthly_price_inr': MONTHLY_PRICE_INR,
         }
 
@@ -122,6 +152,60 @@ class SubscriptionStore:
         matches = self.client.collection(COLLECTION).where('subscription_id', '==', subscription_id).limit(1).stream()
         document = next(matches, None)
         return document.id if document else None
+
+    def record_google_play_status(
+        self, uid: str, product_id: str, purchase_token: str, payload: dict[str, Any],
+    ) -> None:
+        """Bind a verified Play token to one account and persist its state."""
+        state = str(payload.get('subscriptionState') or '').lower()
+        line_items = payload.get('lineItems') if isinstance(payload.get('lineItems'), list) else []
+        item = next((item for item in line_items if item.get('productId') == product_id), None)
+        if not isinstance(item, dict):
+            raise ValueError('The Google Play purchase does not match this plan.')
+        account_ids = payload.get('externalAccountIdentifiers') or {}
+        account_id = str(account_ids.get('obfuscatedExternalAccountId') or '')
+        expected_account = hashlib.sha256(uid.encode('utf-8')).hexdigest()
+        if not account_id or not hmac.compare_digest(account_id, expected_account):
+            raise ValueError('This purchase is not linked to this Veya account. Contact support for help restoring an older purchase.')
+        expiry = item.get('expiryTime')
+        is_active = _google_play_is_active(state, expiry, datetime.now(UTC))
+        update = {
+            'provider': 'google_play',
+            'plan': 'yearly' if product_id.endswith('yearly') else 'monthly',
+            'product_id': product_id,
+            'google_play_state': state,
+            'google_play_purchase_token_hash': hashlib.sha256(purchase_token.encode()).hexdigest(),
+            'current_period_ends_at': expiry,
+            'updated_at': _timestamp(datetime.now(UTC)),
+            'status': 'active' if is_active else 'expired',
+        }
+        token_ref = self.client.collection('veya_play_purchase_owners').document(update['google_play_purchase_token_hash'])
+        user_ref = self.client.collection(COLLECTION).document(uid)
+        transaction = self.client.transaction()
+
+        @firestore.transactional
+        def bind_token(txn):
+            owner = token_ref.get(transaction=txn)
+            if owner.exists and (owner.to_dict() or {}).get('uid') != uid:
+                raise ValueError('This purchase is linked to another Veya account.')
+            txn.set(token_ref, {
+                'uid': uid, 'product_id': product_id,
+                'purchase_token': purchase_token, 'updated_at': update['updated_at'],
+            }, merge=True)
+            txn.set(user_ref, update, merge=True)
+
+        bind_token(transaction)
+
+    def google_play_credentials_for(self, uid: str) -> list[tuple[str, str]]:
+        records = self.client.collection('veya_play_purchase_owners').where('uid', '==', uid).limit(50).stream()
+        credentials = []
+        for snapshot in records:
+            record = snapshot.to_dict() or {}
+            product_id = str(record.get('product_id') or '')
+            token = str(record.get('purchase_token') or '')
+            if product_id in GOOGLE_PLAY_PRODUCT_IDS and token:
+                credentials.append((product_id, token))
+        return credentials
 
 
 def _razorpay_credentials() -> tuple[str, str]:
@@ -196,3 +280,30 @@ def razorpay_configuration() -> dict[str, Any]:
         'monthly_price_inr': os.environ.get('RAZORPAY_MONTHLY_PRICE_INR', MONTHLY_PRICE_INR).strip(),
         'trial_days': TRIAL_DAYS, 'trial_price_inr': '0',
     }
+
+
+async def fetch_google_play_subscription(product_id: str, purchase_token: str) -> dict[str, Any]:
+    """Look up a subscription directly with the Google Play Developer API."""
+    if product_id not in GOOGLE_PLAY_PRODUCT_IDS:
+        raise ValueError('Unknown Google Play subscription product.')
+    package_name = os.environ.get('GOOGLE_PLAY_PACKAGE_NAME', 'app.veya.app').strip()
+    if not package_name:
+        raise RuntimeError('GOOGLE_PLAY_PACKAGE_NAME is not configured.')
+
+    def request() -> dict[str, Any]:
+        credentials, _ = google.auth.default(scopes=[GOOGLE_PLAY_SCOPE])
+        credentials.refresh(GoogleAuthRequest())
+        response = httpx.get(
+            'https://androidpublisher.googleapis.com/androidpublisher/v3/'
+            f'applications/{quote(package_name, safe="")}/purchases/subscriptionsv2/tokens/{quote(purchase_token, safe="")}',
+            headers={'Authorization': f'Bearer {credentials.token}'},
+            timeout=20,
+        )
+        if response.status_code == 410:
+            raise GooglePlayPurchaseExpired('The purchase token has expired.')
+        if response.status_code != 200:
+            print(f'Google Play subscription lookup failed: HTTP {response.status_code}', flush=True)
+            raise RuntimeError('Google Play could not verify this subscription.')
+        return response.json()
+
+    return await asyncio.to_thread(request)

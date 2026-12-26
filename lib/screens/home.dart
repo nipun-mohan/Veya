@@ -1,3 +1,4 @@
+import 'dart:async';
 import '../core/localization.dart';
 import 'package:flutter/material.dart';
 import '../core/store.dart';
@@ -5,6 +6,7 @@ import '../core/platform.dart';
 import '../core/theme.dart';
 import '../widgets/shared.dart';
 import 'settings.dart';
+import 'subscription.dart';
 
 class HomeShell extends StatefulWidget {
   final VeyaStore store;
@@ -16,13 +18,18 @@ class HomeShell extends StatefulWidget {
 class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   int page = 0;
   bool assistantEnabled = false;
+  bool _premiumOpen = false;
   List<Map<String, dynamic>> availableApps = const [];
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _refreshAssistantState();
-    WidgetsBinding.instance.addPostFrameCallback((_) => _warmApps());
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _warmApps();
+      unawaited(widget.store.syncPlayPurchases());
+      unawaited(_openRequestedPremium());
+    });
   }
 
   @override
@@ -33,7 +40,17 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) _refreshAssistantState();
+    if (state == AppLifecycleState.resumed) {
+      _refreshAssistantState();
+      unawaited(widget.store.syncPlayPurchases());
+      unawaited(_openRequestedPremium());
+    }
+  }
+
+  Future<void> _openRequestedPremium() async {
+    final requested =
+        await AndroidBridge.call<bool>('consumePremiumRequest') ?? false;
+    if (requested && mounted) _openPremium();
   }
 
   Future<void> _refreshAssistantState() async {
@@ -61,6 +78,17 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     );
   }
 
+  void _openPremium() {
+    if (_premiumOpen) return;
+    _premiumOpen = true;
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => SubscriptionScreen(store: widget.store),
+      ),
+    ).whenComplete(() => _premiumOpen = false);
+  }
+
   @override
   Widget build(BuildContext context) => Scaffold(
     body: SafeArea(
@@ -71,7 +99,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
             index: page,
             children: [
               _home(),
-              SettingsScreen(store: widget.store),
+              SettingsScreen(store: widget.store, onOpenPremium: _openPremium),
             ],
           ),
         ),
@@ -97,16 +125,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     children: [
       Row(
         children: [
-          const VeyaMark(size: 44),
-          const SizedBox(width: 8),
-          const LText(
-            'veya',
-            style: TextStyle(
-              fontSize: 30,
-              fontWeight: FontWeight.w900,
-              letterSpacing: -1.8,
-            ),
-          ),
+          VeyaBrand(store: widget.store),
           const Spacer(),
           InkWell(
             borderRadius: BorderRadius.circular(24),
@@ -148,6 +167,10 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         ),
       ),
       const SizedBox(height: 22),
+      if (widget.store.subscription?.status != 'active') ...[
+        _PremiumPrompt(onTap: _openPremium),
+        const SizedBox(height: 22),
+      ],
       SizedBox(
         height: 202,
         child: Stack(
@@ -222,6 +245,80 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         ),
       ),
     ],
+  );
+}
+
+class _PremiumPrompt extends StatelessWidget {
+  final VoidCallback onTap;
+  const _PremiumPrompt({required this.onTap});
+
+  @override
+  Widget build(BuildContext context) => Material(
+    color: Colors.transparent,
+    borderRadius: BorderRadius.circular(24),
+    child: InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(24),
+      child: Ink(
+        decoration: BoxDecoration(
+          gradient: const LinearGradient(
+            colors: [Color(0xFF32105D), Color(0xFF5C218C)],
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+          ),
+          borderRadius: BorderRadius.circular(24),
+          border: Border.all(color: VeyaColors.lavender.withValues(alpha: .55)),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(18, 16, 16, 16),
+          child: Row(
+            children: [
+              Container(
+                width: 58,
+                height: 58,
+                decoration: BoxDecoration(
+                  color: VeyaColors.lime,
+                  borderRadius: BorderRadius.circular(18),
+                ),
+                child: const Icon(
+                  Icons.workspace_premium_rounded,
+                  color: VeyaColors.ink,
+                  size: 34,
+                ),
+              ),
+              const SizedBox(width: 15),
+              const Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    LText(
+                      'Veya Premium',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 19,
+                        fontWeight: FontWeight.w900,
+                        letterSpacing: -.6,
+                      ),
+                    ),
+                    SizedBox(height: 3),
+                    LText(
+                      'Unlock unlimited voice typing',
+                      style: TextStyle(color: Color(0xFFE9DDF7), fontSize: 12),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              const Icon(
+                Icons.arrow_forward_rounded,
+                color: Colors.white,
+                size: 24,
+              ),
+            ],
+          ),
+        ),
+      ),
+    ),
   );
 }
 

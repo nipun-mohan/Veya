@@ -1,0 +1,3 @@
+Premium subscribers now see a badge in Veya.
+The Premium card returns when your subscription is inactive.
+Improved subscription and floating assistant navigation.

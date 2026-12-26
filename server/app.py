@@ -26,7 +26,8 @@ from server.dashboard import DASHBOARD_HTML, GatewayMetrics, SUBSCRIPTIONS
 from server.privacy import DELETE_ACCOUNT_HTML, PRIVACY_POLICY_HTML, TERMS_OF_SERVICE_HTML
 from server.subscriptions import (
     SubscriptionStore, create_razorpay_subscription, fetch_razorpay_subscription,
-    razorpay_configuration, verify_razorpay_checkout, verify_razorpay_webhook,
+    fetch_google_play_subscription, GooglePlayPurchaseExpired, razorpay_configuration, verify_razorpay_checkout,
+    verify_razorpay_webhook,
 )
 from server.minimoth import send_otp as minimoth_send_otp, verify_otp as minimoth_verify_otp
 
@@ -88,6 +89,36 @@ async def enforce_processing_rate_limit(uid: str, operation: str) -> None:
         f'processing:{operation}:{_rate_key(uid)}', 24, 15 * 60,
         'Too many requests. Please wait a few minutes and try again.',
     )
+
+
+async def require_premium(store: SubscriptionStore, identity: dict[str, object]) -> dict:
+    """Validate Play entitlement at request time; fail closed if unavailable."""
+    uid = str(identity['uid'])
+    try:
+        credentials = await asyncio.to_thread(store.google_play_credentials_for, uid)
+        if not credentials:
+            raise HTTPException(402, 'Veya Premium is required. Open Veya to subscribe or restore your purchase.')
+        unavailable = False
+        for product_id, purchase_token in credentials:
+            try:
+                payload = await fetch_google_play_subscription(product_id, purchase_token)
+                await asyncio.to_thread(store.record_google_play_status, uid, product_id, purchase_token, payload)
+                status = await asyncio.to_thread(store.entitlement_for, uid, str(identity.get('phone_number') or '') or None)
+                if status.get('status') == 'active':
+                    return status
+            except GooglePlayPurchaseExpired:
+                continue
+            except Exception as error:
+                print(f'Play entitlement lookup failed: {type(error).__name__}', flush=True)
+                unavailable = True
+        if unavailable:
+            raise HTTPException(503, 'Veya could not verify your subscription. Please check your connection and try again.')
+        raise HTTPException(402, 'Your Veya Premium subscription is not active. Open Veya to manage or restore your purchase.')
+    except HTTPException:
+        raise
+    except Exception as error:
+        print(f'Premium verification unavailable: {type(error).__name__}', flush=True)
+        raise HTTPException(503, 'Veya could not verify your subscription. Please check your connection and try again.')
 # Secret-manager values can include a terminal newline. Header values cannot.
 SARVAM_API_KEY = os.environ.get('SARVAM_API_KEY', '').strip()
 SARVAM_STT_MODEL = os.environ.get('SARVAM_STT_MODEL', 'saaras:v4')
@@ -276,12 +307,22 @@ async def verify_phone_otp(body: OtpVerifyRequest, request: Request):
 
 @app.get('/v1/subscription')
 async def subscription_status(request: Request):
-    """Return the authenticated user's server-side Razorpay entitlement state."""
+    """Return a freshly verified Play entitlement when one is registered."""
     identity = verified_firebase_user(request)
     uid = str(identity['uid'])
     phone = identity.get('phone_number')
     try:
-        return request.app.state.subscriptions.entitlement_for(uid, str(phone) if phone else None)
+        store = request.app.state.subscriptions
+        try:
+            return await require_premium(store, identity)
+        except HTTPException as error:
+            if error.status_code != 402:
+                raise
+            status = await asyncio.to_thread(store.entitlement_for, uid, str(phone) if phone else None)
+            status['status'] = 'expired'
+            return status
+    except HTTPException:
+        raise
     except Exception as error:
         print(f'Subscription store unavailable: {error!r}', flush=True)
         raise HTTPException(503, 'Subscription service is temporarily unavailable.')
@@ -336,6 +377,38 @@ async def subscription_verify(request: Request):
     except RuntimeError as error:
         print(f'Razorpay subscription verification unavailable: {error!r}', flush=True)
         raise HTTPException(503, 'Payment verification is temporarily unavailable.')
+
+
+@app.post('/v1/subscription/google-play/verify')
+async def verify_google_play_subscription(request: Request):
+    """Validate a Play purchase token before granting a Premium entitlement."""
+    identity = verified_firebase_user(request)
+    uid = str(identity['uid'])
+    try:
+        body = await request.json()
+        product_id = str(body.get('product_id') or '')
+        purchase_token = str(body.get('purchase_token') or '')
+        if not product_id or not purchase_token or len(purchase_token) > 4096:
+            raise HTTPException(400, 'The Google Play purchase is incomplete.')
+        payload = await fetch_google_play_subscription(product_id, purchase_token)
+        request.app.state.subscriptions.record_google_play_status(
+            uid, product_id, purchase_token, payload,
+        )
+        return request.app.state.subscriptions.entitlement_for(
+            uid, str(identity.get('phone_number') or '') or None,
+        )
+    except HTTPException:
+        raise
+    except ValueError as error:
+        raise HTTPException(400, str(error))
+    except RuntimeError as error:
+        print(f'Google Play purchase verification unavailable: {error!r}', flush=True)
+        raise HTTPException(503, 'Google Play could not verify this subscription.')
+    except GooglePlayPurchaseExpired:
+        raise HTTPException(400, 'This Google Play purchase has expired.')
+    except Exception as error:
+        print(f'Google Play purchase verification failed: {type(error).__name__}', flush=True)
+        raise HTTPException(503, 'Google Play could not verify this subscription.')
 
 
 @app.post('/v1/subscription/razorpay/webhook', include_in_schema=False)
@@ -798,6 +871,7 @@ def internal_overview(request: Request):
 async def translate_compat(payload: TranslateRequest, request: Request):
     """Serve older app builds that translate an already-transcribed string."""
     identity = verified_firebase_user(request)
+    await require_premium(request.app.state.subscriptions, identity)
     await enforce_processing_rate_limit(str(identity['uid']), 'translate')
     ensure_sarvam()
     ensure_language(payload.source_language)
@@ -820,6 +894,7 @@ async def transcribe_compat(
 ):
     """Serve older app builds that upload audio before calling /translate."""
     identity = verified_firebase_user(request)
+    await require_premium(request.app.state.subscriptions, identity)
     await enforce_processing_rate_limit(str(identity['uid']), 'transcribe')
     ensure_sarvam()
     ensure_language(source_language)
@@ -858,6 +933,7 @@ async def transcribe_compat(
 @app.post('/styles')
 async def deferred_styles(req: DeferredStylesRequest, request: Request):
     identity = verified_firebase_user(request)
+    await require_premium(request.app.state.subscriptions, identity)
     await enforce_processing_rate_limit(str(identity['uid']), 'styles')
     ensure_sarvam()
     ensure_language(req.source_language)
@@ -882,6 +958,7 @@ async def deferred_styles_raw(request: Request):
     if request.headers.get('content-type', '').split(';', 1)[0].strip() != 'application/octet-stream':
         raise HTTPException(415, 'Use the Veya style payload format.')
     identity = verified_firebase_user(request)
+    await require_premium(request.app.state.subscriptions, identity)
     await enforce_processing_rate_limit(str(identity['uid']), 'styles')
     try:
         encoded = await request.body()
@@ -915,6 +992,7 @@ async def process_audio_bytes(
 ):
     global last_process_breakdown_ms
     identity = verified_firebase_user(request)
+    await require_premium(request.app.state.subscriptions, identity)
     await enforce_processing_rate_limit(str(identity['uid']), 'audio')
     ensure_sarvam()
     ensure_language(source_language)
@@ -990,6 +1068,7 @@ async def stream_audio(websocket: WebSocket):
     stream_outcome = 'failed'
     try:
         identity = verified_firebase_socket(websocket)
+        await require_premium(websocket.app.state.subscriptions, identity)
         await enforce_processing_rate_limit(str(identity['uid']), 'stream')
         ensure_sarvam()
         source_language = websocket.query_params.get('source_language', '')
@@ -998,7 +1077,7 @@ async def stream_audio(websocket: WebSocket):
         stream_started = True
     except HTTPException as error:
         await websocket.send_json({'type': 'error', 'message': error.detail})
-        await websocket.close(code=4401)
+        await websocket.close(code=4402 if error.status_code == 402 else 4401 if error.status_code == 401 else 1011)
         return
 
     params = {

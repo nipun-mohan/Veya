@@ -20,6 +20,86 @@ class VeyaMark extends StatelessWidget {
   );
 }
 
+class VeyaBrand extends StatelessWidget {
+  final VeyaStore store;
+  final double size;
+  final Color textColor;
+  const VeyaBrand({
+    super.key,
+    required this.store,
+    this.size = 44,
+    this.textColor = VeyaColors.ink,
+  });
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: store,
+    builder: (context, _) {
+      final active = store.subscription?.status == 'active';
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          VeyaMark(size: size),
+          const SizedBox(width: 8),
+          SizedBox(
+            height: size,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Text(
+                  'veya',
+                  style: TextStyle(
+                    color: textColor,
+                    fontSize: active ? 24 : 30,
+                    height: 1,
+                    fontWeight: FontWeight.w900,
+                    letterSpacing: -1.8,
+                  ),
+                ),
+                if (active) ...[
+                  const SizedBox(height: 3),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 5,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: VeyaColors.ink,
+                      borderRadius: BorderRadius.circular(20),
+                    ),
+                    child: const Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.workspace_premium_rounded,
+                          size: 10,
+                          color: VeyaColors.mango,
+                        ),
+                        SizedBox(width: 3),
+                        Text(
+                          'PREMIUM',
+                          style: TextStyle(
+                            color: VeyaColors.mango,
+                            fontSize: 8,
+                            height: 1,
+                            fontWeight: FontWeight.w900,
+                            letterSpacing: .3,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ],
+      );
+    },
+  );
+}
+
 /// Circular companion for the floating-assistant preview.  It deliberately
 /// shares the exact V-wave measurements of [VeyaMark].
 class VeyaOrb extends StatelessWidget {

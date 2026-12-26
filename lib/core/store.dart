@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:firebase_auth/firebase_auth.dart';
+import 'package:in_app_purchase/in_app_purchase.dart';
+import 'package:in_app_purchase_android/in_app_purchase_android.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'models.dart';
@@ -24,6 +26,7 @@ class VeyaStore extends ChangeNotifier {
   bool accessibilityConsentAccepted = false;
   SubscriptionStatus? subscription;
   bool subscriptionLoading = false;
+  bool _syncingPlayPurchases = false;
   List<String> allowedApps = [
     'com.whatsapp',
     'com.google.android.gm',
@@ -131,8 +134,7 @@ class VeyaStore extends ChangeNotifier {
     });
   }
 
-  /// Subscription is informational during the rollout. A failure must never
-  /// interrupt the assistant, onboarding, or translation experience.
+  /// Refresh the display state; the server independently enforces entitlement.
   Future<void> refreshSubscription() async {
     if (FirebaseAuth.instance.currentUser == null || endpoint.isEmpty) return;
     subscriptionLoading = true;
@@ -140,11 +142,57 @@ class VeyaStore extends ChangeNotifier {
     try {
       subscription = await SubscriptionApi(endpoint).status();
     } catch (_) {
-      // Firestore is enabled with the payment rollout. Until then the app
-      // remains fully usable and simply omits the account status card.
+      // Keep the last display state; server authorization remains authoritative.
     } finally {
       subscriptionLoading = false;
       notifyListeners();
+    }
+  }
+
+  Future<void> syncPlayPurchases() async {
+    if (_syncingPlayPurchases ||
+        kIsWeb ||
+        defaultTargetPlatform != TargetPlatform.android ||
+        FirebaseAuth.instance.currentUser == null ||
+        endpoint.isEmpty)
+      return;
+    _syncingPlayPurchases = true;
+    try {
+      final billing = InAppPurchase.instance;
+      if (!await billing.isAvailable()) return;
+      final response = await billing
+          .getPlatformAddition<InAppPurchaseAndroidPlatformAddition>()
+          .queryPastPurchases();
+      if (response.error != null) return;
+      for (final purchase in response.pastPurchases) {
+        if (!{
+              'veya_premium_monthly',
+              'veya_premium_yearly',
+            }.contains(purchase.productID) ||
+            purchase.status == PurchaseStatus.pending ||
+            purchase.verificationData.serverVerificationData.isEmpty)
+          continue;
+        try {
+          final verified = await SubscriptionApi(endpoint)
+              .verifyGooglePlayPurchase(
+                productId: purchase.productID,
+                purchaseToken: purchase.verificationData.serverVerificationData,
+              );
+          if (verified.isTrialing) {
+            applySubscription(verified);
+            if (purchase.pendingCompletePurchase)
+              await billing.completePurchase(purchase);
+            return;
+          }
+        } catch (_) {
+          // Retry when Veya is opened again or through Restore purchase.
+        }
+      }
+      await refreshSubscription();
+    } catch (_) {
+      // Play may be unavailable; the server remains authoritative.
+    } finally {
+      _syncingPlayPurchases = false;
     }
   }
 

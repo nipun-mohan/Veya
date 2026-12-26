@@ -20,6 +20,7 @@ import com.google.android.gms.common.api.Status
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import io.flutter.plugins.GeneratedPluginRegistrant
 import java.security.MessageDigest
 
 class MainActivity : FlutterActivity() {
@@ -41,7 +42,11 @@ class MainActivity : FlutterActivity() {
   super.onCreate(savedInstanceState)
  }
  override fun configureFlutterEngine(engine: FlutterEngine) {
-  super.configureFlutterEngine(engine)
+  // Register plugins explicitly. The application ID differs from the Kotlin
+  // namespace, so relying on the embedding's reflective lookup can omit the
+  // registrar from a minified release build. Without it, platform plugins
+  // such as SharedPreferences are unavailable and startup cannot continue.
+  GeneratedPluginRegistrant.registerWith(engine)
   bridge = MethodChannel(engine.dartExecutor.binaryMessenger, "app.veya/assistant")
   bridge.setMethodCallHandler { call, result ->
    val prefs = getSharedPreferences("assistant", MODE_PRIVATE)
@@ -66,6 +71,11 @@ class MainActivity : FlutterActivity() {
      result.success(null)
     }
     "isEnabled" -> result.success(isAccessibilityEnabled())
+    "consumePremiumRequest" -> {
+     val requested = prefs.getBoolean("openPremiumRequested", false)
+     if (requested) prefs.edit().remove("openPremiumRequested").apply()
+     result.success(requested)
+    }
     "isMicrophoneGranted" -> result.success(
      checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
     )

@@ -203,9 +203,7 @@ class _OnboardingScreenState extends State<OnboardingScreen>
   Future<void> savePhone({bool isResend = false}) async {
     final profile = PhoneProfile.parse(dial, phone.text);
     if (profile == null) {
-      setState(
-        () => error = 'Enter a valid 10-digit Indian mobile number.',
-      );
+      setState(() => error = 'Enter a valid 10-digit Indian mobile number.');
       return;
     }
     // A prior OTP verification on this device already established ownership of
@@ -712,21 +710,12 @@ class _OnboardingScreenState extends State<OnboardingScreen>
       color: VeyaColors.ink,
       borderRadius: BorderRadius.circular(28),
     ),
-    child: const Column(
+    child: Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Row(
           children: [
-            VeyaMark(size: 40),
-            SizedBox(width: 12),
-            LText(
-              'veya',
-              style: TextStyle(
-                color: Colors.white,
-                fontSize: 28,
-                fontWeight: FontWeight.bold,
-              ),
-            ),
+            VeyaBrand(store: widget.store, size: 40, textColor: Colors.white),
           ],
         ),
         SizedBox(height: 24),

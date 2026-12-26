@@ -84,6 +84,7 @@ class FloatingAssistant : AccessibilityService(), SensorEventListener {
  // sent to the streaming gateway.
  @Volatile private var state = "idle"
  private var hidden = false
+ private var openingVeya = false
  private var targetPackage = ""
  private var requestId = 0
  private var pulse: ValueAnimator? = null
@@ -211,6 +212,10 @@ class FloatingAssistant : AccessibilityService(), SensorEventListener {
  fun refresh() {
   val root = rootInActiveWindow ?: return
   val pkg = root.packageName?.toString() ?: return
+  if (openingVeya) {
+   if (pkg == packageName) openingVeya = false
+   return
+  }
   val allowed = prefs.getStringSet("allowedApps", emptySet())!!.contains(pkg)
   val focus = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
   if (!allowed || focus?.isPassword == true || focus?.isEditable != true) {
@@ -806,8 +811,10 @@ private fun cancel() {
    Log.e("VeyaAssistant","Recording processing failed",e)
    main.post {
     if(id==requestId) {
-     failure(if (e.message?.contains("401") == true || e.message?.contains("403") == true || e.message?.contains("session has expired", ignoreCase = true) == true)
-      "Your Veya session needs to be refreshed. Open Veya and try again."
+     val reason=e.message.orEmpty()
+     failure(if (reason.contains("Veya Premium", ignoreCase = true) || reason.contains("subscription", ignoreCase = true)) reason
+      else if (reason.contains("401") || reason.contains("403") || reason.contains("session has expired", ignoreCase = true))
+       "Your Veya session needs to be refreshed. Open Veya and try again."
       else "We couldn't process that recording. Please try again.")
     }
    }
@@ -899,7 +906,21 @@ private fun cancel() {
    return JSONObject(raw)
   }
  }
- private fun failure(message:String) { state="error"; show(280) { box -> box.addView(text(message,14f)); box.addView(button("Try again") { bubble() }); box.addView(button("Hide") { hidden=true; remove() }) } }
+ private fun failure(message:String) { state="error"; show(280) { box ->
+  val isPremium = message.contains("Premium", ignoreCase = true) || message.contains("subscription", ignoreCase = true)
+  box.addView(text(message,14f).apply { if (isPremium) setTextColor(Color.WHITE) })
+  if (isPremium) {
+   box.addView(button("Open Veya") {
+    prefs.edit().putBoolean("openPremiumRequested", true).apply()
+    openingVeya = true
+    remove()
+    startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+   }.apply { setTextColor(mango) })
+  } else {
+   box.addView(button("Try again") { bubble() })
+  }
+  box.addView(button("Hide") { hidden=true; remove() }.apply { if (isPremium) setTextColor(Color.WHITE) })
+ } }
  private fun languageLabels(code: String): Pair<String, String> = when (code) {
   "hi-IN" -> "Hindi" to "हिन्दी"
   "as-IN" -> "Assamese" to "অসমীয়া"

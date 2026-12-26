@@ -7,15 +7,19 @@ import '../core/theme.dart';
 /// Displays the policy from the public site instead of bundling a copy. This
 /// means updates published at the policy URL are shown the next time it opens.
 class PrivacyPolicyScreen extends StatefulWidget {
-  const PrivacyPolicyScreen({super.key});
+  final bool terms;
+  const PrivacyPolicyScreen({super.key, this.terms = false});
 
   @override
   State<PrivacyPolicyScreen> createState() => _PrivacyPolicyScreenState();
 }
 
 class _PrivacyPolicyScreenState extends State<PrivacyPolicyScreen> {
-  static final _primaryUrl = Uri.parse('https://heyveya.app/privacy');
-  static final _fallbackUrl = Uri.parse('https://api.heyveya.app/privacy');
+  Uri get _primaryUrl =>
+      Uri.parse('https://heyveya.app/${widget.terms ? 'terms' : 'privacy'}');
+  Uri get _fallbackUrl => Uri.parse(
+    'https://api.heyveya.app/${widget.terms ? 'terms' : 'privacy'}',
+  );
   late final WebViewController _controller;
   bool _loading = true;
   bool _usingFallback = false;
@@ -49,8 +53,7 @@ class _PrivacyPolicyScreenState extends State<PrivacyPolicyScreen> {
             if (mounted) {
               setState(() {
                 _loading = false;
-                _error =
-                    'We could not load the privacy policy. Please try again.';
+                _error = 'We could not load this page. Please try again.';
               });
             }
           },
@@ -74,9 +77,9 @@ class _PrivacyPolicyScreenState extends State<PrivacyPolicyScreen> {
         icon: const Icon(Icons.arrow_back_rounded),
         onPressed: () => Navigator.pop(context),
       ),
-      title: const LText(
-        'Privacy policy',
-        style: TextStyle(fontWeight: FontWeight.w900),
+      title: LText(
+        widget.terms ? 'Terms of service' : 'Privacy policy',
+        style: const TextStyle(fontWeight: FontWeight.w900),
       ),
     ),
     body: Stack(

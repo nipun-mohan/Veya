@@ -11,7 +11,12 @@ import 'privacy_policy.dart';
 
 class SettingsScreen extends StatefulWidget {
   final VeyaStore store;
-  const SettingsScreen({super.key, required this.store});
+  final VoidCallback onOpenPremium;
+  const SettingsScreen({
+    super.key,
+    required this.store,
+    required this.onOpenPremium,
+  });
   @override
   State<SettingsScreen> createState() => _SettingsScreenState();
 }
@@ -248,16 +253,7 @@ class _SettingsScreenState extends State<SettingsScreen>
         children: [
           Row(
             children: [
-              const VeyaMark(size: 42),
-              const SizedBox(width: 8),
-              const LText(
-                'veya',
-                style: TextStyle(
-                  fontSize: 30,
-                  fontWeight: FontWeight.w900,
-                  letterSpacing: -1.8,
-                ),
-              ),
+              VeyaBrand(store: widget.store, size: 42),
               const Spacer(),
               const Eyebrow(
                 'JUST\nTHE WAY YOU\nLIKE IT',
@@ -272,6 +268,15 @@ class _SettingsScreenState extends State<SettingsScreen>
             padding: EdgeInsets.zero,
             child: Column(
               children: [
+                _PreferenceRow(
+                  icon: Icons.workspace_premium_rounded,
+                  title: 'Veya Premium',
+                  subtitle: widget.store.subscription?.status == 'active'
+                      ? 'Active'
+                      : 'View subscription options',
+                  onTap: widget.onOpenPremium,
+                ),
+                const Divider(),
                 _PreferenceRow(
                   icon: Icons.language_outlined,
                   title: 'Speaking language',
