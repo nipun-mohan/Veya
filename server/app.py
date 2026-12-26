@@ -6,6 +6,7 @@ import html
 import hashlib
 import hmac
 import json
+import math
 import os
 import subprocess
 import tempfile
@@ -49,7 +50,7 @@ class SlidingWindowRateLimiter:
         self._requests: dict[str, deque[float]] = defaultdict(deque)
         self._lock = asyncio.Lock()
 
-    async def allow(self, key: str, limit: int, window_seconds: int) -> bool:
+    async def retry_after(self, key: str, limit: int, window_seconds: int) -> int:
         now = time.monotonic()
         async with self._lock:
             entries = self._requests[key]
@@ -57,9 +58,9 @@ class SlidingWindowRateLimiter:
             while entries and entries[0] <= cutoff:
                 entries.popleft()
             if len(entries) >= limit:
-                return False
+                return max(1, math.ceil(entries[0] + window_seconds - now))
             entries.append(now)
-            return True
+            return 0
 
 
 rate_limiter = SlidingWindowRateLimiter()
@@ -71,8 +72,9 @@ def _rate_key(value: str) -> str:
 
 
 async def enforce_rate_limit(key: str, limit: int, window_seconds: int, message: str) -> None:
-    if not await rate_limiter.allow(key, limit, window_seconds):
-        raise HTTPException(429, message)
+    retry_after = await rate_limiter.retry_after(key, limit, window_seconds)
+    if retry_after:
+        raise HTTPException(429, message, headers={'Retry-After': str(retry_after)})
 
 
 async def enforce_otp_rate_limit(request: Request, phone: str, action: str) -> None:
@@ -85,9 +87,12 @@ async def enforce_otp_rate_limit(request: Request, phone: str, action: str) -> N
 
 
 async def enforce_processing_rate_limit(uid: str, operation: str) -> None:
+    # Tone exploration involves multiple requests for one message. Keep a
+    # generous safeguard without treating normal editing like OTP traffic.
+    limit = 180 if operation == 'styles' else 120 if operation in {'translate', 'transcribe', 'audio', 'stream'} else 24
     await enforce_rate_limit(
-        f'processing:{operation}:{_rate_key(uid)}', 24, 15 * 60,
-        'Too many requests. Please wait a few minutes and try again.',
+        f'processing:{operation}:{_rate_key(uid)}', limit, 15 * 60,
+        'Veya is temporarily busy. Please try again shortly.',
     )
 
 
@@ -95,6 +100,18 @@ async def require_premium(store: SubscriptionStore, identity: dict[str, object])
     """Validate Play entitlement at request time; fail closed if unavailable."""
     uid = str(identity['uid'])
     try:
+        # This fixed reviewer account is the only subscription exception. The
+        # UID comes from a verified Firebase ID token, not from request input.
+        if TEST_OTP_PHONE == '+919999999999' and TEST_OTP_CODE:
+            phone = str(identity.get('phone_number') or '')
+            if not phone:
+                try:
+                    user = await asyncio.to_thread(firebase_auth.get_user, uid)
+                    phone = user.phone_number or ''
+                except firebase_auth.UserNotFoundError:
+                    phone = ''
+            if hmac.compare_digest(phone, TEST_OTP_PHONE):
+                return {'status': 'active', 'provider': 'test', 'plan': 'test', 'enforcement_enabled': True}
         credentials = await asyncio.to_thread(store.google_play_credentials_for, uid)
         if not credentials:
             raise HTTPException(402, 'Veya Premium is required. Open Veya to subscribe or restore your purchase.')
@@ -447,6 +464,20 @@ class DeferredStylesRequest(BaseModel):
     original_text: str = Field(min_length=1, max_length=6000)
     english_text: str = ''
     source_language: str
+    tone: str | None = None
+
+
+TONE_INSTRUCTIONS = {
+    'professional': 'Use clear, respectful workplace language.',
+    'casual': 'Use relaxed, natural everyday language.',
+    'friendly': 'Use warm, approachable language.',
+    'short': 'Be concise while retaining the important meaning.',
+    'empathetic': 'Use sensitive, supportive, thoughtful language.',
+    'sarcastic': 'Use a lightly sarcastic tone without adding new claims.',
+    'gen-z': 'Use contemporary, natural Gen-Z phrasing without forced slang.',
+    'angry': 'Express frustration firmly without threats, abuse, or invented facts.',
+    'rewrite': 'Improve clarity and grammar while retaining the original tone.',
+}
 
 
 class AudioDurationLimitExceeded(Exception):
@@ -758,6 +789,34 @@ async def sarvam_deferred_styles(
         raise HTTPException(502, 'Sarvam returned invalid deferred styles.')
 
 
+async def sarvam_tone(client: httpx.AsyncClient, english: str, tone: str) -> str:
+    instruction = TONE_INSTRUCTIONS.get(tone)
+    if instruction is None:
+        raise HTTPException(400, 'This tone is not supported.')
+    prompt = (
+        'Return JSON only with one non-empty string field named text. '
+        'Rewrite the supplied message in the requested style. Preserve its meaning, '
+        'names, numbers and intent. Do not add facts, explanations or labels. '
+        f'Style: {instruction}\nMessage: {json.dumps(english, ensure_ascii=False)}'
+    )
+    response = await client.post(
+        f'{SARVAM_BASE_URL}/v1/chat/completions',
+        headers={**sarvam_headers(), 'Content-Type': 'application/json'},
+        json={'model': SARVAM_STYLE_MODEL, 'messages': [{'role': 'user', 'content': prompt}],
+              'temperature': 0.2, 'max_tokens': 350, 'response_format': {'type': 'json_object'}},
+    )
+    if response.status_code >= 300:
+        raise gateway_error('Sarvam tone generation', response)
+    try:
+        result = json.loads(response.json()['choices'][0]['message']['content'])['text']
+        if not isinstance(result, str) or not result.strip():
+            raise ValueError('empty tone output')
+        app.state.metrics.record_sarvam_style(prompt, result)
+        return result.strip()
+    except (KeyError, IndexError, TypeError, ValueError, json.JSONDecodeError):
+        raise HTTPException(502, 'Sarvam returned an invalid tone response.')
+
+
 async def create_response(client: httpx.AsyncClient, transcript: str, source_language: str) -> dict[str, object]:
     # Produce both visible styles inside the authenticated recording request.
     # A separate mobile /styles call is rejected by the edge WAF on some
@@ -938,6 +997,13 @@ async def deferred_styles(req: DeferredStylesRequest, request: Request):
     ensure_sarvam()
     ensure_language(req.source_language)
     try:
+        if req.tone is not None:
+            if req.tone not in TONE_INSTRUCTIONS:
+                raise HTTPException(400, 'This tone is not supported.')
+            english = req.english_text or await sarvam_translate(
+                request.app.state.sarvam_client, req.original_text, req.source_language,
+            )
+            return {'tone': req.tone, 'text': await sarvam_tone(request.app.state.sarvam_client, english, req.tone)}
         styles = await sarvam_deferred_styles(
             request.app.state.sarvam_client,
             req.original_text,
@@ -969,6 +1035,13 @@ async def deferred_styles_raw(request: Request):
     ensure_sarvam()
     ensure_language(req.source_language)
     try:
+        if req.tone is not None:
+            if req.tone not in TONE_INSTRUCTIONS:
+                raise HTTPException(400, 'This tone is not supported.')
+            english = req.english_text or await sarvam_translate(
+                request.app.state.sarvam_client, req.original_text, req.source_language,
+            )
+            return {'tone': req.tone, 'text': await sarvam_tone(request.app.state.sarvam_client, english, req.tone)}
         styles = await sarvam_deferred_styles(
             request.app.state.sarvam_client,
             req.original_text,

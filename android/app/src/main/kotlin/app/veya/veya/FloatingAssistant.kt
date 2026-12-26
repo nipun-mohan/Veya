@@ -85,6 +85,8 @@ class FloatingAssistant : AccessibilityService(), SensorEventListener {
  @Volatile private var state = "idle"
  private var hidden = false
  private var openingVeya = false
+ private var bubbleHasEdit = false
+ private var pendingFocusCheck: Runnable? = null
  private var targetPackage = ""
  private var requestId = 0
  private var pulse: ValueAnimator? = null
@@ -159,36 +161,11 @@ class FloatingAssistant : AccessibilityService(), SensorEventListener {
   }
  }
  override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-  // rootInActiveWindow is null while the current app is closing or Android is
-  // switching to the launcher. The former refresh-only implementation returned
-  // in that case, leaving a live microphone and WebSocket behind. Wait for the
-  // window switch to settle, then stop an active recording unless the original
-  // target is still the foreground app.
-  if (
-   state == "recording" && targetPackage.isNotBlank() &&
-   event?.eventType in setOf(
-    AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
-    AccessibilityEvent.TYPE_WINDOWS_CHANGED,
-   )
-  ) {
-   val eventPackage = event?.packageName?.toString()
-   if (eventPackage != targetPackage && eventPackage != packageName) {
-    main.postDelayed({
-     if (state != "recording") return@postDelayed
-     val foregroundPackage = rootInActiveWindow?.packageName?.toString()
-     if (foregroundPackage == null || foregroundPackage != targetPackage) {
-      Log.i("VeyaAssistant", "Stopping recording after target app left foreground: $foregroundPackage")
-      cancel()
-      remove()
-      targetPackage = ""
-     }
-    }, 120)
-   }
-  }
   refresh()
  }
  override fun onInterrupt() { cancel(); remove() }
  override fun onDestroy() {
+  clearFocusCheck()
   tokenRefreshTask?.cancel(false)
   tokenWorker.shutdownNow()
   sensor?.unregisterListener(this); cancel(); remove(); worker.shutdownNow(); streamWorker.shutdownNow(); instance = null
@@ -209,8 +186,44 @@ class FloatingAssistant : AccessibilityService(), SensorEventListener {
  }
  override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
  fun restore() { hidden = false; refresh() }
+ private fun applicationRoot(): AccessibilityNodeInfo? {
+  val active = rootInActiveWindow
+  val windowList = windows
+  val activeWindow = active?.let { node -> windowList.firstOrNull { it.id == node.windowId } }
+  if (active != null && (activeWindow == null || activeWindow.type == AccessibilityWindowInfo.TYPE_APPLICATION)) return active
+  // The keyboard or our overlay can temporarily be the active window. Use the
+  // foreground application window instead of treating the IME as a new app.
+  return windowList.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.isActive }?.root
+   ?: windowList.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.isFocused }?.root
+   ?: windowList.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }?.root
+ }
+ private fun clearFocusCheck() {
+  pendingFocusCheck?.let { main.removeCallbacks(it) }
+  pendingFocusCheck = null
+ }
+ private fun scheduleFocusCheck() {
+  if (pendingFocusCheck != null) return
+  val expectedTarget = targetPackage
+  val check = Runnable {
+   pendingFocusCheck = null
+   if (targetPackage != expectedTarget || state == "idle") return@Runnable
+   val current = applicationRoot()
+   val currentPackage = current?.packageName?.toString()
+   val focus = current?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+   if (currentPackage != expectedTarget || focus?.isPassword == true ||
+       (state == "recording" && focus?.isEditable != true)) {
+    Log.i("VeyaAssistant", "Closing assistant after confirmed focus change")
+    cancel(); remove(); targetPackage = ""
+   }
+  }
+  pendingFocusCheck = check
+  main.postDelayed(check, 1500)
+ }
  fun refresh() {
-  val root = rootInActiveWindow ?: return
+  val root = applicationRoot() ?: run {
+   if (state != "idle") scheduleFocusCheck()
+   return
+  }
   val pkg = root.packageName?.toString() ?: return
   if (openingVeya) {
    if (pkg == packageName) openingVeya = false
@@ -218,6 +231,23 @@ class FloatingAssistant : AccessibilityService(), SensorEventListener {
   }
   val allowed = prefs.getStringSet("allowedApps", emptySet())!!.contains(pkg)
   val focus = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+  if (state != "idle" && targetPackage.isNotBlank()) {
+   if (pkg != targetPackage || focus?.isPassword == true) {
+    scheduleFocusCheck()
+    return
+   }
+   // Result controls and Gmail's composer can temporarily remove input focus.
+   // Keep the result open in the same app; check recording focus after a delay.
+   if (state == "results" || state == "generating" || state == "error") {
+    clearFocusCheck()
+    return
+   }
+   if (state == "recording" && focus?.isEditable != true) {
+    scheduleFocusCheck()
+    return
+   }
+   clearFocusCheck()
+  }
   if (!allowed || focus?.isPassword == true || focus?.isEditable != true) {
    // A back press can leave a WhatsApp chat for its conversation list without
    // changing the package name. There is no longer a message field to serve,
@@ -235,6 +265,21 @@ class FloatingAssistant : AccessibilityService(), SensorEventListener {
   if (hidden) return
   if (panel != null && targetPackage != pkg && pkg != packageName) { cancel(); remove() }
   if (panel == null && focus?.isEditable == true) { targetPackage = pkg; bubble() }
+  else if (state == "idle" && panel != null && bubbleHasEdit != focusedText(focus).isNotEmpty()) { bubble() }
+ }
+ private fun focusedText(node: AccessibilityNodeInfo?): String {
+  if (node == null || !node.isEditable || node.isPassword ||
+      (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && node.isShowingHintText)) return ""
+  val value = node.text?.toString() ?: return ""
+  val visible = value.trim()
+  val hint = node.hintText?.toString()?.trim().orEmpty()
+  val description = node.contentDescription?.toString()?.trim().orEmpty()
+  // Some apps expose the composer hint as text without marking it as a hint.
+  val placeholder = listOf("message", "type a message", "write a message")
+   .any { visible.equals(it, ignoreCase = true) }
+  if (visible.isEmpty() || (hint.isNotEmpty() && visible == hint) ||
+      (description.isNotEmpty() && visible == description) || placeholder) return ""
+  return value
  }
  private fun background() = GradientDrawable().apply { setColor(ink); cornerRadius = dp(24).toFloat() }
  private fun recorderBackground() = GradientDrawable().apply {
@@ -430,34 +475,33 @@ class FloatingAssistant : AccessibilityService(), SensorEventListener {
   }
  }
  private fun showResultSheet(content: (LinearLayout) -> Unit) {
+  // Remove the recording overlay before replacing the tracked panel. Leaving
+  // it attached creates an invisible touch-blocking window after closing.
   remove()
-  val screenWidth = resources.displayMetrics.widthPixels
-  val sideMargin = dp(12)
-  val sheetWidth = screenWidth - sideMargin * 2
-  val view = MovableResultSheet().apply {
+  // Cover the existing IME instead of dismissing it. The focused app and its
+  // keyboard remain in place, so removing this overlay reveals the keyboard.
+  val keyboard = windows.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+  val bounds = Rect()
+  keyboard?.getBoundsInScreen(bounds)
+  val screen = resources.displayMetrics
+  val usableKeyboard = !bounds.isEmpty && bounds.width() > 0 && bounds.height() > 0
+  val sheetWidth = if (usableKeyboard) bounds.width() else screen.widthPixels
+  val sheetHeight = if (usableKeyboard) bounds.height() else (screen.heightPixels * .40f).toInt()
+  val view = LinearLayout(this).apply {
    orientation = LinearLayout.VERTICAL
-   background = responseBackground()
-   elevation = dp(18).toFloat()
-   // Reader and dialog share an edge with no empty top or bottom band.
-   setPadding(0, 0, 0, 0)
+   setBackgroundColor(Color.rgb(18, 10, 27))
+   setPadding(dp(10), dp(8), dp(10), dp(8))
   }
   content(view)
-  view.measure(
-   View.MeasureSpec.makeMeasureSpec(sheetWidth, View.MeasureSpec.EXACTLY),
-   View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
-  )
   val lp = WindowManager.LayoutParams(
-   sheetWidth,
-   WindowManager.LayoutParams.WRAP_CONTENT,
-   WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-   WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+   sheetWidth, sheetHeight, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+   WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
    PixelFormat.TRANSLUCENT,
   ).apply {
    gravity = Gravity.TOP or Gravity.LEFT
-   x = sideMargin
-   y = dp(28)
-   flags = flags or WindowManager.LayoutParams.FLAG_DIM_BEHIND
-   dimAmount = .62f
+   x = if (usableKeyboard) bounds.left else 0
+   y = if (usableKeyboard) bounds.top else screen.heightPixels - sheetHeight
   }
   panel = view; params = lp; wm.addView(view, lp)
  }
@@ -503,15 +547,43 @@ class FloatingAssistant : AccessibilityService(), SensorEventListener {
   val scale=prefs.getFloat("floatingIconScale",1f).coerceIn(.75f,1.35f)
   val opacity=prefs.getFloat("floatingIconOpacity",.9f).coerceIn(.35f,1f)
   val orb = Orb(false)
+  bubbleHasEdit = focusedText(applicationRoot()?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)).isNotEmpty()
   // Reserve clear space around the icon so the press/drag scale animation is
   // never clipped by the overlay window.
   val frame = LinearLayout(this).apply {
-   orientation=LinearLayout.VERTICAL; gravity=Gravity.CENTER; clipChildren=false; clipToPadding=false
+   orientation=LinearLayout.HORIZONTAL; gravity=Gravity.CENTER; clipChildren=false; clipToPadding=false
    addView(orb, LinearLayout.LayoutParams((dp(54)*scale).roundToInt(), (dp(54)*scale).roundToInt()))
+   if (bubbleHasEdit) {
+    val edit = object : View(this@FloatingAssistant) {
+     private val pen = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = mango; style = Paint.Style.FILL }
+     override fun onDraw(canvas: Canvas) {
+      val cx = width / 2f; val cy = height / 2f
+      val pencil = Path().apply {
+       moveTo(cx-dp(9), cy+dp(5)); lineTo(cx+dp(3), cy-dp(7))
+       lineTo(cx+dp(7), cy-dp(3)); lineTo(cx-dp(5), cy+dp(9))
+       lineTo(cx-dp(10), cy+dp(10)); close()
+      }
+      val cap = Path().apply {
+       moveTo(cx+dp(4), cy-dp(8)); lineTo(cx+dp(6), cy-dp(10))
+       quadTo(cx+dp(7), cy-dp(11), cx+dp(8), cy-dp(10))
+       lineTo(cx+dp(10), cy-dp(8)); quadTo(cx+dp(11), cy-dp(7), cx+dp(10), cy-dp(6))
+       lineTo(cx+dp(8), cy-dp(4)); close()
+      }
+      canvas.drawPath(pencil, pen); canvas.drawPath(cap, pen)
+     }
+    }.apply {
+     contentDescription = "Improve text"; background = GradientDrawable().apply {
+      shape = GradientDrawable.OVAL; setColor(ink); setStroke(dp(1), mango)
+     }
+     setOnClickListener { haptic(); improveFocusedText() }
+    }
+    addView(edit, LinearLayout.LayoutParams((dp(42)*scale).roundToInt(), (dp(42)*scale).roundToInt()).apply { leftMargin = dp(4) })
+   }
   }
-  val lp = WindowManager.LayoutParams((dp(64)*scale).roundToInt(), (dp(64)*scale).roundToInt(), WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+  val width = (dp(if (bubbleHasEdit) 110 else 64)*scale).roundToInt()
+  val lp = WindowManager.LayoutParams(width, (dp(64)*scale).roundToInt(), WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL, PixelFormat.TRANSLUCENT).apply {
-    gravity=Gravity.TOP or Gravity.LEFT; x=this@FloatingAssistant.x; y=this@FloatingAssistant.y
+    gravity=Gravity.TOP or Gravity.LEFT; x=this@FloatingAssistant.x.coerceIn(0, max(0, resources.displayMetrics.widthPixels-width)); y=this@FloatingAssistant.y
   }
   frame.alpha=opacity
   panel = frame; params = lp
@@ -544,6 +616,8 @@ class FloatingAssistant : AccessibilityService(), SensorEventListener {
  }
 private fun cancel() {
   requestId++
+  streamRequestId = -1
+  clearFocusCheck()
   main.removeCallbacks(amplitudeTicker); main.removeCallbacks(silenceWatcher)
   streamSocket?.send(JSONObject().put("event", "cancel").toString())
   streamSocket?.close(1000, "cancelled"); streamSocket=null
@@ -575,7 +649,13 @@ private fun cancel() {
    // making a tap appear to do nothing before capture began.
    recorderControls(); main.post(amplitudeTicker); main.postDelayed(silenceWatcher,1_000)
    main.post {
-    if (state == "recording") startSarvamStream(requestId)
+    if (state == "recording") {
+     try { startSarvamStream(requestId) }
+     catch (error: Exception) {
+      Log.e("VeyaAssistant", "Could not start audio stream", error)
+      cancel(); failure("Could not start the microphone. Please try again.")
+     }
+    }
    }
   } catch(e: Exception) { Log.e("VeyaAssistant", "Floating recorder startup failed", e); cancel(); failure("Could not start recording. Open Veya once, then try again.") }
  }
@@ -641,7 +721,7 @@ private fun cancel() {
        if(id == streamRequestId) { streamSocket=null; results(data) }
       }
       "error" -> main.post {
-       if(id == streamRequestId) { streamSocket=null; failure(data.optString("message", "We couldn't process that recording. Please try again.")) }
+       if(id == streamRequestId) { cancel(); failure(data.optString("message", "We couldn't process that recording. Please try again.")) }
       }
      }
     }
@@ -658,7 +738,7 @@ private fun cancel() {
      }
      main.post {
       if(id == streamRequestId && state != "idle") {
-       streamSocket=null
+       cancel()
        failure(if (response?.code == 401 || response?.code == 403)
         "Veya could not refresh your session. Check your connection and try again."
         else "We couldn't process that recording. Please try again.")
@@ -691,7 +771,15 @@ private fun cancel() {
   val chunk=ByteArray(3200) // 100 ms of mono linear16 at 16 kHz.
   while(state == "recording" && id == streamRequestId && streamRecorder === audio) {
    val count=audio.read(chunk,0,chunk.size)
-   if(count <= 0) continue
+   if (count < 0) {
+    main.post {
+     if (id == streamRequestId && state == "recording") {
+      cancel(); failure("The microphone stopped. Please try recording again.")
+     }
+    }
+    return
+   }
+   if(count == 0) continue
    var peak=0
    var index=0
    while(index + 1 < count) {
@@ -820,6 +908,37 @@ private fun cancel() {
    }
   } finally { file.delete(); if(recordingFile==file) recordingFile=null }
  }
+ private fun improveFocusedText() {
+  val root = applicationRoot()
+  val node = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+  val original = focusedText(node)
+  if (root?.packageName?.toString() != targetPackage || original.isEmpty()) {
+   Toast.makeText(this, "Tap a text field with text first.", Toast.LENGTH_SHORT).show(); refresh(); return
+  }
+  if (original.length > 6000) {
+   Toast.makeText(this, "Please shorten the text to 6,000 characters or fewer.", Toast.LENGTH_LONG).show(); return
+  }
+  val source = prefs.getString("language", "en-IN") ?: "en-IN"
+  val endpoint = prefs.getString("endpoint", "")!!.trimEnd('/')
+  val id = ++requestId
+  state = "generating"
+  generatingControls()
+  worker.execute {
+   try {
+    val result = postJson("$endpoint/translate", JSONObject().put("text", original).put("source_language", source))
+    main.post { if (id == requestId) results(result, original) }
+   } catch (error: Exception) {
+    Log.e("VeyaAssistant", "Text processing failed", error)
+    main.post {
+     if (id == requestId) {
+      val reason = error.message.orEmpty()
+      failure(if (reason.contains("Premium", ignoreCase = true) || reason.contains("subscription", ignoreCase = true)) reason
+       else "We couldn't process that text. Please try again.")
+     }
+    }
+   }
+  }
+ }
  private fun postRecording(url:String, file:File, language:String):JSONObject {
   val requestBody=file.asRequestBody("audio/mp4".toMediaType())
   fun requestFor(token: String?) = Request.Builder()
@@ -888,11 +1007,18 @@ private fun cancel() {
    Log.d("VeyaAssistant", "Firebase ID token refreshed silently")
   }
  }
- private fun postJson(url: String, body: JSONObject): JSONObject {
+ private class RetryLater(val seconds: Long) : Exception()
+
+ private fun postJson(url: String, body: JSONObject, opaque: Boolean = false): JSONObject {
   // Style text is safe JSON. The normal endpoint avoids edge WAF rejection of
   // opaque payloads before they reach the authenticated Cloud Run service.
+  val payload = if (opaque) android.util.Base64.encodeToString(
+   body.toString().toByteArray(Charsets.UTF_8),
+   android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP or android.util.Base64.NO_PADDING,
+  ) else body.toString()
+  val mediaType = if (opaque) "application/octet-stream" else "application/json"
   fun requestFor(token: String?) = Request.Builder().url(url)
-   .post(body.toString().toRequestBody("application/json".toMediaType()))
+   .post(payload.toRequestBody(mediaType.toMediaType()))
    .apply { token?.takeIf { it.isNotBlank() }?.let { header("Authorization", "Bearer $it") } }
    .build()
   var response=httpClient.newCall(requestFor(activeFirebaseToken())).execute()
@@ -902,7 +1028,14 @@ private fun cancel() {
   }
   response.use { response ->
    val raw = response.body?.string().orEmpty()
-   if (!response.isSuccessful) error("Style request failed (${response.code}).")
+   if (!response.isSuccessful) {
+    if (response.code == 429) {
+     val seconds = response.header("Retry-After")?.toLongOrNull()?.coerceIn(1, 900) ?: 15L
+     throw RetryLater(seconds)
+    }
+    val detail = runCatching { JSONObject(raw).optString("detail") }.getOrDefault("")
+    error(detail.ifBlank { "Text request failed (${response.code})." })
+   }
    return JSONObject(raw)
   }
  }
@@ -936,196 +1069,141 @@ private fun cancel() {
   "pa-IN" -> "Punjabi" to "ਪੰਜਾਬੀ"
   else -> "English" to "English"
  }
- private fun results(data:JSONObject) {
-  state="results"
-  val resultRequest=requestId
-  val styles=data.optJSONObject("styles") ?: JSONObject()
-  var selectedKey="casual"
-  var selected=styles.optString("casual",data.optString("english_text"))
-  val original=data.optString("original_text")
-  val sourceCode=prefs.getString("language", "en-IN") ?: "en-IN"
-  val detected=data.optString("detected_language", "unknown")
-  val casual=styles.optString("casual",data.optString("english_text"))
-  Log.i(
-   "VeyaAssistant",
-   "Result metadata: detectedLanguage=$detected selectedLanguage=$sourceCode " +
-    "originalChars=${original.length} originalLatin=${original.count { it.isLetter() && it.code < 128 }} " +
-    "casualChars=${casual.length} casualLatin=${casual.count { it.isLetter() && it.code < 128 }}",
+ private fun results(data:JSONObject, replaceOriginal: String? = null) {
+  state = "results"
+  val styles = data.optJSONObject("styles") ?: JSONObject()
+  val english = data.optString("english_text")
+  val original = data.optString("original_text")
+  val source = prefs.getString("language", "en-IN") ?: "en-IN"
+  val pages = listOf(
+   Triple("casual", "😎 Casual", styles.optString("casual", english)),
+   Triple("professional", "👔 Professional", styles.optString("formal", english)),
+   Triple("friendly", "😊 Friendly", ""), Triple("short", "✂️ Short", ""),
+   Triple("empathetic", "🤗 Empathetic", ""), Triple("sarcastic", "🙃 Sarcastic", ""),
+   Triple("gen-z", "🤙 Gen-Z", ""), Triple("angry", "😠 Angry", ""),
+   Triple("rewrite", "✍️ Rewrite", ""), Triple("original", "🌐 ${languageLabels(source).second}", original),
   )
-  val language=languageLabels(sourceCode)
+  var selected = 0
+  fun rounded(fill: Int, radius: Int = 14, stroke: Int? = null) = GradientDrawable().apply {
+   setColor(fill); cornerRadius = dp(radius).toFloat()
+   stroke?.let { setStroke(dp(1), it) }
+  }
   showResultSheet { box ->
-   val pages=mutableListOf<Triple<String,String,String>>().apply {
-    add(Triple("casual","Casual",styles.optString("casual",data.optString("english_text"))))
-    add(Triple("formal","Formal",styles.optString("formal", casual)))
-    add(Triple("original",language.second,original))
+   val header = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; orientation = LinearLayout.HORIZONTAL }
+   fun action(label: String, description: String, click: () -> Unit) = TextView(this).apply {
+    text = label; textSize = 17f; gravity = Gravity.CENTER; setTextColor(Color.WHITE)
+    contentDescription = description; background = rounded(Color.rgb(42, 24, 60), 22)
+    setOnClickListener { haptic(); click() }
    }
-   var page=0
-   lateinit var refreshPage: () -> Unit
-   fun rounded(fill:Int, radius:Int=18, stroke:Int?=null, strokeWidth:Int=1) = GradientDrawable().apply {
-    setColor(fill); cornerRadius=dp(radius).toFloat()
-    stroke?.let { setStroke(dp(strokeWidth),it) }
-   }
-   fun layeredSurface(
-    from: Int,
-    to: Int,
-    radius: Int = 18,
-    stroke: Int = Color.rgb(110, 69, 149),
-   ) = GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(from, to)).apply {
-    cornerRadius=dp(radius).toFloat()
-    setStroke(dp(1),stroke)
-   }
-   val content=TextView(this).apply {
-    text=selected; textSize=13f; gravity=Gravity.START; setTextColor(Color.rgb(246,246,242)); setTypeface(null,Typeface.NORMAL)
-    setLineSpacing(dp(3).toFloat(),1f); setPadding(dp(12),dp(11),dp(42),dp(10))
-   }
-   val resultScroller=ScrollView(this).apply {
-    addView(content)
-    isVerticalScrollBarEnabled=true; isScrollbarFadingEnabled=false
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-     verticalScrollbarThumbDrawable=rounded(mango,4)
-     verticalScrollbarTrackDrawable=rounded(Color.rgb(64,66,67),4)
+   header.addView(action("×", "Close results") { bubble() }, LinearLayout.LayoutParams(dp(42), dp(42)))
+   val chips = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; orientation = LinearLayout.HORIZONTAL }
+   val chipViews = mutableListOf<TextView>()
+   val scroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(chips) }
+   header.addView(scroll, LinearLayout.LayoutParams(0, dp(42), 1f).apply { leftMargin = dp(8); rightMargin = dp(8) })
+   val microphone = object : View(this) {
+    private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = ink; style = Paint.Style.FILL }
+    private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+     color = ink; style = Paint.Style.STROKE; strokeWidth = dp(2).toFloat(); strokeCap = Paint.Cap.ROUND
     }
-    setOnTouchListener { _, event ->
-     when (event.actionMasked) {
-      MotionEvent.ACTION_DOWN -> box.requestDisallowInterceptTouchEvent(true)
-      MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> box.requestDisallowInterceptTouchEvent(false)
-     }
-     false
+    override fun onDraw(canvas: Canvas) {
+     val cx = width / 2f; val cy = height / 2f
+     canvas.drawRoundRect(RectF(cx-dp(4), cy-dp(10), cx+dp(4), cy+dp(3)), dp(4).toFloat(), dp(4).toFloat(), fill)
+     canvas.drawArc(RectF(cx-dp(8), cy-dp(5), cx+dp(8), cy+dp(10)), 0f, 180f, false, line)
+     canvas.drawLine(cx, cy+dp(10), cx, cy+dp(13), line)
+     canvas.drawLine(cx-dp(4), cy+dp(13), cx+dp(4), cy+dp(13), line)
     }
+   }.apply {
+    contentDescription = "Record again"; background = rounded(mango, 22)
+    setOnClickListener { haptic(); state = "idle"; startRecording() }
    }
-   val viewer=FrameLayout(this).apply {
-    // The reader follows the parent gradient instead of dropping into a
-    // disconnected black rectangle, while remaining dark enough for text.
-    // Avoid a stroke so the tab bridge remains a clean opening into the reader.
-    background=layeredSurface(Color.rgb(26,10,48), Color.rgb(47,18,82), 20, Color.TRANSPARENT)
-    elevation=dp(5).toFloat()
-   }
-   viewer.addView(resultScroller,FrameLayout.LayoutParams(-1,-1).apply { bottomMargin=dp(40) })
-   // Keep the close affordance inside the reader itself.  It is a text glyph,
-   // not an outlined chip, so it remains crisp on every overlay background.
-   val close=TextView(this).apply {
-    text="×"; textSize=27f; gravity=Gravity.CENTER
-    setTextColor(Color.rgb(255,250,244)); setTypeface(null,Typeface.BOLD)
-    contentDescription="Close"
-    elevation=dp(12).toFloat()
-    setOnClickListener { haptic(); bubble() }
-   }
-   viewer.addView(close,FrameLayout.LayoutParams(dp(38),dp(38),Gravity.TOP or Gravity.RIGHT).apply {
-    topMargin=dp(2); rightMargin=dp(3)
-   })
-   content.measure(
-    View.MeasureSpec.makeMeasureSpec(resources.displayMetrics.widthPixels-dp(40),View.MeasureSpec.EXACTLY),
-    View.MeasureSpec.makeMeasureSpec(0,View.MeasureSpec.UNSPECIFIED),
-   )
-   // Three roomy vertical tabs need a taller minimum to keep their icons and
-   // labels fully visible at every text length.
-   val viewerHeight=(content.measuredHeight+dp(70)).coerceIn(dp(210),dp(242))
-   (box as? MovableResultSheet)?.resultScrollArea = viewer
+   header.addView(microphone, LinearLayout.LayoutParams(dp(42), dp(42)))
+   box.addView(header, LinearLayout.LayoutParams(-1, dp(42)))
 
-   val grid=LinearLayout(this).apply {
-   orientation=LinearLayout.VERTICAL
-    gravity=Gravity.CENTER
-    // Tabs have their own surface so their labels and icons can breathe.
-    setPadding(dp(6),dp(8),dp(6),dp(8))
-    background=layeredSurface(Color.rgb(31,9,56), Color.rgb(50,18,88),20,Color.rgb(90,53,128))
-    elevation=dp(5).toFloat()
-    clipChildren=false
+   val cache = mutableMapOf<String, String>()
+   pages.filter { it.third.isNotBlank() }.forEach { cache[it.first] = it.third }
+   val loading = mutableSetOf<String>()
+   var retryAt = 0L
+   val output = TextView(this).apply {
+    textSize = 15f; setTextColor(Color.WHITE); setLineSpacing(dp(3).toFloat(), 1f)
+    setPadding(dp(14), dp(14), dp(14), dp(14)); background = rounded(Color.rgb(39, 25, 54), 14)
    }
-   val cards=mutableListOf<FrameLayout>()
-   val cardIcons=mutableListOf<StyleGlyph>()
-   val iconShells=mutableListOf<FrameLayout>()
-   val cardLabels=mutableListOf<TextView>()
+   val listScroll = ScrollView(this).apply { addView(output) }
+   box.addView(listScroll, LinearLayout.LayoutParams(-1, 0, 1f).apply { topMargin = dp(8) })
+   val footer = LinearLayout(this).apply { gravity = Gravity.END or Gravity.CENTER_VERTICAL; orientation = LinearLayout.HORIZONTAL }
+   val copy = action("Copy", "Copy selected text") {
+    val value = cache[pages[selected].first] ?: return@action
+    (getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager).setPrimaryClip(
+     android.content.ClipData.newPlainText("Veya message", value))
+    Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show()
+   }.apply { textSize = 13f }
+   val apply = action(if (replaceOriginal == null) "Insert" else "Replace", "Apply selected text") {
+    cache[pages[selected].first]?.let { insert(it, replaceOriginal) }
+   }.apply { textSize = 13f; setTypeface(null, Typeface.BOLD); setTextColor(ink); background = rounded(mango, 20) }
+   footer.addView(copy, LinearLayout.LayoutParams(dp(70), dp(36)))
+   footer.addView(apply, LinearLayout.LayoutParams(dp(80), dp(36)).apply { leftMargin = dp(8) })
+   box.addView(footer, LinearLayout.LayoutParams(-1, dp(40)))
+   fun updateOutput() {
+    val value = cache[pages[selected].first]
+    output.text = value ?: "Generating ${pages[selected].second.substringAfter(' ')}…"
+    copy.isEnabled = value != null; apply.isEnabled = value != null
+    copy.alpha = if (value != null) 1f else .4f; apply.alpha = if (value != null) 1f else .4f
+    listScroll.scrollTo(0, 0)
+   }
+   fun select(index: Int) {
+    selected = index
+    chipViews.forEachIndexed { i, chip ->
+     chip.setTextColor(if (i == index) ink else Color.WHITE)
+     chip.background = rounded(if (i == index) mango else Color.rgb(42, 24, 60), 22)
+    }
+    val tone = pages[index].first
+    updateOutput()
+    if (cache.containsKey(tone)) return
+    val remaining = ((retryAt - SystemClock.elapsedRealtime() + 999) / 1000).coerceAtLeast(0)
+    if (remaining > 0) {
+     output.text = "Veya is busy. Try this tone again in $remaining seconds. Your other results are still available."
+     return
+    }
+    if (!loading.add(tone)) return
+    val endpoint = prefs.getString("endpoint", "")!!.trimEnd('/')
+    worker.execute {
+     try {
+      val body = JSONObject().put("original_text", original).put("english_text", english)
+       .put("source_language", source).put("tone", tone)
+      val value = postJson("$endpoint/styles-raw", body, opaque = true).getString("text")
+      main.post {
+       loading.remove(tone)
+       if (panel === box && state == "results") {
+        cache[tone] = value
+        if (pages[selected].first == tone) updateOutput()
+       }
+      }
+     } catch (error: Exception) {
+      Log.w("VeyaAssistant", "Tone request failed: ${error.javaClass.simpleName}")
+      main.post {
+       loading.remove(tone)
+       if (error is RetryLater) retryAt = SystemClock.elapsedRealtime() + error.seconds * 1000
+       if (panel === box && state == "results" && pages[selected].first == tone) {
+        output.text = if (error is RetryLater)
+         "Veya is busy. Try this tone again in ${error.seconds} seconds. Your other results are still available."
+        else "Couldn't generate this tone. Tap it to try again. Your other results are still available."
+       }
+      }
+     }
+    }
+   }
    pages.forEachIndexed { index, item ->
-     val card=FrameLayout(this).apply {
-      isClickable=true; isFocusable=true
-      setOnClickListener { if(page!=index) { haptic(); page=index; refreshPage() } }
-     }
-     val body=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL; gravity=Gravity.CENTER }
-     val icon=StyleGlyph(item.first,language.second)
-     val iconShell=FrameLayout(this).apply { foregroundGravity=Gravity.CENTER }
-     iconShell.addView(icon,FrameLayout.LayoutParams(dp(30),dp(30),Gravity.CENTER))
-     val label=TextView(this).apply { text=item.second; textSize=9f; gravity=Gravity.CENTER; isSingleLine=true; setTypeface(null,Typeface.BOLD) }
-     body.addView(iconShell,LinearLayout.LayoutParams(dp(42),dp(38)).apply {
-      gravity=Gravity.CENTER_HORIZONTAL; topMargin=dp(3); bottomMargin=dp(3)
-     })
-     body.addView(label,LinearLayout.LayoutParams(-1,dp(12)))
-     card.addView(body,FrameLayout.LayoutParams(-1,-1))
-     cards.add(card); cardIcons.add(icon); iconShells.add(iconShell); cardLabels.add(label)
-     grid.addView(card,LinearLayout.LayoutParams(-1,0,1f).apply {
-      if(index<pages.lastIndex) bottomMargin=dp(6)
-     })
-   }
-   // Separate surfaces keep the style controls airy while the reader remains
-   // focused on the selected text.
-   val resultBody=FrameLayout(this).apply { clipChildren=false; clipToPadding=false }
-   val tabBridge=View(this).apply {
-    background=rounded(Color.rgb(42,15,75),7)
-   }
-   resultBody.addView(viewer,FrameLayout.LayoutParams(-1,viewerHeight).apply { leftMargin=dp(76) })
-   // This bridge spans the container gap, making the active tab visibly open
-   // into the text it controls.
-   resultBody.addView(tabBridge,FrameLayout.LayoutParams(dp(10),dp(34)).apply { leftMargin=dp(68) })
-   resultBody.addView(grid,FrameLayout.LayoutParams(dp(72),viewerHeight))
-   box.addView(resultBody,LinearLayout.LayoutParams(-1,viewerHeight))
-
-   refreshPage = {
-    val next=pages[page]
-    selectedKey=next.first; selected=next.third; content.text=selected
-    resultScroller.scrollTo(0,0)
-    cards.forEachIndexed { index, card ->
-     val active=index==page
-     // Selection lives on the icon and label only—never on a large purple tile.
-     card.background=ColorDrawable(Color.TRANSPARENT)
-     iconShells[index].background=if(active) rounded(mango,14) else rounded(Color.rgb(31,9,56),14)
-     iconShells[index].elevation=if(active) dp(5).toFloat() else 0f
-     cardIcons[index].active=active
-     cardLabels[index].setTextColor(if(active) mango else Color.rgb(244,244,241))
-     card.animate().cancel()
-     card.translationY=if(active) -dp(2).toFloat() else 0f
-     card.scaleX=if(active) 1.035f else 1f
-     card.scaleY=if(active) 1.035f else 1f
-     card.animate().translationY(0f).scaleX(1f).scaleY(1f).setDuration(190).setInterpolator(OvershootInterpolator(.75f)).start()
+    val chip = TextView(this).apply {
+     text = item.second; textSize = 13f; gravity = Gravity.CENTER; setTypeface(null, Typeface.BOLD)
+     setPadding(dp(14), 0, dp(14), 0); setOnClickListener { haptic(); select(index) }
     }
-    val bridgeLp=tabBridge.layoutParams as FrameLayout.LayoutParams
-    bridgeLp.topMargin=page*(viewerHeight/pages.size)+(viewerHeight/pages.size-dp(34))/2
-    tabBridge.layoutParams=bridgeLp
-    tabBridge.pivotX=0f; tabBridge.scaleX=0f; tabBridge.alpha=.35f
-    tabBridge.animate().alpha(1f).scaleX(1f).setDuration(220).setInterpolator(OvershootInterpolator(.8f)).start()
-    content.animate().cancel(); content.alpha=0f; content.translationY=dp(5).toFloat()
-    content.animate().alpha(1f).translationY(0f).setDuration(150).start()
+    chipViews.add(chip)
+    chips.addView(chip, LinearLayout.LayoutParams(-2, dp(38)).apply { rightMargin = dp(6) })
    }
-   refreshPage()
-
-   val footer=LinearLayout(this).apply { gravity=Gravity.CENTER_VERTICAL }
-   val copy=CopyGlyph().apply {
-    contentDescription="Copy message"
-    setOnClickListener {
-     haptic()
-     (getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager).setPrimaryClip(
-      android.content.ClipData.newPlainText("Veya message",selected)
-     )
-     Toast.makeText(this@FloatingAssistant,"Copied",Toast.LENGTH_SHORT).show()
-    }
-   }
-   footer.addView(copy,LinearLayout.LayoutParams(dp(28),dp(28)))
-   footer.addView(Space(this),LinearLayout.LayoutParams(0,dp(1),1f))
-   val insert=TextView(this).apply {
-    text="Insert"; textSize=13f; gravity=Gravity.CENTER; setTextColor(Color.rgb(26,20,9)); setTypeface(null,Typeface.BOLD)
-    // Keep the action and the active style state on the one Mango accent.
-    background=rounded(mango,25); setOnClickListener { haptic(); insert(selected) }
-   }
-   footer.addView(insert,LinearLayout.LayoutParams(dp(66),dp(30)))
-   // Keep actions within the reader so each selected tab is a self-contained
-   // review panel: read, scroll, copy, or insert without another footer.
-   viewer.addView(footer,FrameLayout.LayoutParams(-1,dp(36),Gravity.BOTTOM).apply {
-    leftMargin=dp(8); rightMargin=dp(8); bottomMargin=dp(4)
-   })
-   // The streaming gateway already returns the final Casual and Formal
-   // rewrites together with the result. No second request is needed here.
+   select(0)
   }
  }
- private fun insert(value:String) {
-  val root=rootInActiveWindow
+ private fun insert(value:String, replaceOriginal:String? = null) {
+  val root=applicationRoot()
   val node=root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
   if(root?.packageName?.toString()!=targetPackage || node==null || !node.isEditable || node.isPassword) {
    Toast.makeText(this,"Tap the message field, then Insert again.",Toast.LENGTH_LONG).show(); return
@@ -1138,8 +1216,11 @@ private fun cancel() {
   val visible=raw.trim()
   val isComposerPlaceholder=listOf("message", "type a message", "write a message").any { visible.equals(it, ignoreCase=true) }
   val old=if(visible.isNotEmpty() && (visible==hint || visible==description || isComposerPlaceholder)) "" else raw
+  if (replaceOriginal != null && old != replaceOriginal) {
+   Toast.makeText(this,"The field changed. Open the editor again to update it.",Toast.LENGTH_LONG).show(); return
+  }
   val a=node.textSelectionStart.coerceIn(0,old.length); val b=node.textSelectionEnd.coerceIn(a,old.length)
-  val merged=old.substring(0,a)+value+old.substring(b)
+  val merged=if (replaceOriginal != null) value else old.substring(0,a)+value+old.substring(b)
   val ok=node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,merged) })
   if(ok) bubble() else Toast.makeText(this,"This field does not support Insert. Use Copy instead.",Toast.LENGTH_LONG).show()
  }

@@ -1,4 +1,6 @@
 import asyncio
+import base64
+import json
 from datetime import UTC, datetime, timedelta
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -38,6 +40,21 @@ class FakeStore:
 
 
 class PremiumGateTests(unittest.IsolatedAsyncioTestCase):
+    async def test_only_configured_test_identity_is_exempt(self):
+        with patch('server.app.TEST_OTP_PHONE', '+919999999999'), patch('server.app.TEST_OTP_CODE', 'configured'):
+            result = await require_premium(FakeStore([]), {'uid': 'reviewer', 'phone_number': '+919999999999'})
+            self.assertEqual(result['status'], 'active')
+            self.assertEqual(result['provider'], 'test')
+            with self.assertRaises(HTTPException) as error:
+                await require_premium(FakeStore([]), {'uid': 'other', 'phone_number': '+919999999998'})
+            self.assertEqual(error.exception.status_code, 402)
+
+    async def test_test_identity_without_phone_claim_uses_firebase_user(self):
+        user = MagicMock(phone_number='+919999999999')
+        with patch('server.app.TEST_OTP_PHONE', '+919999999999'), patch('server.app.TEST_OTP_CODE', 'configured'), patch('server.app.firebase_auth.get_user', return_value=user):
+            result = await require_premium(FakeStore([]), {'uid': 'reviewer'})
+            self.assertEqual(result['provider'], 'test')
+
     async def test_missing_purchase_is_denied(self):
         with self.assertRaises(HTTPException) as error:
             await require_premium(FakeStore([]), {'uid': 'user'})
@@ -83,6 +100,28 @@ class ProtectedRouteTests(unittest.TestCase):
             with TestClient(app).websocket_connect('/stream') as socket:
                 self.assertEqual(socket.receive_json()['type'], 'error')
                 self.assertEqual(socket.receive()['code'], 4402)
+
+    def test_tone_requests_are_authenticated_and_validated(self):
+        app.state.subscriptions = FakeStore([])
+        app.state.metrics = MagicMock()
+        app.state.sarvam_client = MagicMock()
+        client = TestClient(app)
+        payload = {'original_text': 'Hello', 'english_text': 'Hello', 'source_language': 'en-IN', 'tone': 'gen-z'}
+        body = base64.urlsafe_b64encode(json.dumps(payload).encode())
+        headers = {'content-type': 'application/octet-stream'}
+        with patch('server.app.verified_firebase_user', return_value={'uid': 'user'}):
+            self.assertEqual(client.post('/styles-raw', content=body, headers=headers).status_code, 402)
+            with patch('server.app.require_premium', new=AsyncMock(return_value={'status': 'active'})), \
+                 patch('server.app.enforce_processing_rate_limit', new=AsyncMock()), \
+                 patch('server.app.ensure_sarvam'), \
+                 patch('server.app.sarvam_tone', new=AsyncMock(return_value='Hey!')) as tone:
+                response = client.post('/styles-raw', content=body, headers=headers)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json(), {'tone': 'gen-z', 'text': 'Hey!'})
+                tone.assert_awaited_once()
+                payload['tone'] = 'unsupported'
+                invalid = base64.urlsafe_b64encode(json.dumps(payload).encode())
+                self.assertEqual(client.post('/styles-raw', content=invalid, headers=headers).status_code, 400)
 
 
 if __name__ == '__main__':
